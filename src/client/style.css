@@ -304,6 +304,20 @@ code { color: var(--cyan); }
 .cm-lint-line { background: rgb(247 118 142 / 8%); }
 .cm-flash-line { animation: flash 1.4s ease-out; }
 @keyframes flash { from { background: rgb(224 175 104 / 35%); } to { background: transparent; } }
+/* Bidirectional SyncTeX correspondence highlight (TeX <-> PDF). */
+.cm-sync-line {
+  background: rgb(224 175 104 / 18%) !important;
+  box-shadow: inset 3px 0 0 rgb(224 175 104 / 90%);
+}
+.cm-sync-line.cm-sync-pulse-a { animation: cm-sync-a 0.9s ease-out; }
+.cm-sync-line.cm-sync-pulse-b { animation: cm-sync-b 0.9s ease-out; }
+@keyframes cm-sync-a { from { background: rgb(224 175 104 / 45%); } to { background: rgb(224 175 104 / 18%); } }
+@keyframes cm-sync-b { from { background: rgb(224 175 104 / 45%); } to { background: rgb(224 175 104 / 18%); } }
+.cm-sync-word {
+  background: rgb(245 166 35 / 38%);
+  border-bottom: 2px solid rgb(245 166 35 / 95%);
+  border-radius: 2px;
+}
 
 /* ---------------------------------------------------------------- comments */
 
@@ -497,16 +511,35 @@ code { color: var(--cyan); }
 .pdf-find input:focus { outline: none; border-color: var(--accent); }
 .pdf-find .count { min-width: 64px; color: var(--dim); font-size: 11px; text-align: center; }
 .pdf-find .count.none { color: var(--danger); }
-.pdf-marker {
+/* SyncTeX correspondence boxes on the PDF (percent-positioned, survives zoom). */
+.pdf-sync-box {
   position: absolute;
-  left: 0;
-  right: 0;
-  height: 18px;
-  background: rgb(224 175 104 / 35%);
+  z-index: 2;
+  background: rgb(255 190 50 / 24%);
+  border-left: 3px solid rgb(230 132 0 / 92%);
+  border-radius: 2px;
+  mix-blend-mode: multiply;
   pointer-events: none;
-  animation: fadeout 1.8s ease-out forwards;
+  animation: pdf-sync-arrive 0.9s ease-out;
 }
-@keyframes fadeout { 0%, 50% { opacity: 1; } 100% { opacity: 0; } }
+.pdf-sync-word {
+  position: absolute;
+  z-index: 3;
+  background: rgb(255 152 0 / 45%);
+  outline: 1.5px solid rgb(217 110 0 / 90%);
+  border-radius: 2px;
+  mix-blend-mode: multiply;
+  pointer-events: none;
+  animation: pdf-sync-word-arrive 0.9s ease-out;
+}
+@keyframes pdf-sync-arrive {
+  from { background: rgb(255 170 0 / 55%); }
+  to { background: rgb(255 190 50 / 24%); }
+}
+@keyframes pdf-sync-word-arrive {
+  from { background: rgb(255 120 0 / 75%); transform: scale(1.06); }
+  to { background: rgb(255 152 0 / 45%); transform: scale(1); }
+}
 .viewer-empty { display: grid; position: absolute; inset: 0; place-items: center; padding: 24px; color: var(--muted); text-align: center; }
 .viewer-empty .big { margin-bottom: 8px; color: var(--dim); font-size: 13px; }
 .viewer-empty button { margin-top: 10px; }
@@ -976,6 +1009,14 @@ button.busy { opacity: .75; cursor: progress; }
 [data-theme="light"] ::selection { background: rgb(9 105 218 / 20%) !important; }
 [data-theme="light"] .cm-searchMatch { background: rgb(255 200 60 / 35%) !important; }
 [data-theme="light"] .cm-searchMatch-selected { background: rgb(255 170 0 / 50%) !important; }
+[data-theme="light"] .cm-sync-line {
+  background: rgb(255 196 64 / 24%) !important;
+  box-shadow: inset 3px 0 0 rgb(217 119 6 / 95%);
+}
+[data-theme="light"] .cm-sync-word {
+  background: rgb(255 174 36 / 48%);
+  border-bottom-color: rgb(194 94 0 / 95%);
+}
 /* Author colours are pastels: dark letters read better on them here. */
 [data-theme="light"] .presence .person,
 [data-theme="light"] .cm-comment-marker { color: #1f2328; }
@@ -993,6 +1034,7 @@ button.busy { opacity: .75; cursor: progress; }
 [data-theme="light"] .picker { box-shadow: 0 12px 36px rgb(0 0 0 / 18%); }
 [data-theme="light"] .menu,
 [data-theme="light"] .toast,
+[data-theme="light"] .pdf-find,
 [data-theme="light"] .cm-comment-tip button { box-shadow: 0 6px 18px rgb(0 0 0 / 15%); }
 
 /* ------------------------------------------------------------ Overleaf link */

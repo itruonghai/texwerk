@@ -3,10 +3,10 @@ import { Awareness } from 'y-protocols/awareness';
 import { colorFor } from '@shared/files.ts';
 import { Provider } from '@shared/provider.ts';
 import { formatMegabytes, GITHUB_MAX_FILE_BYTES, LARGE_FILE_BYTES, pdfSizeLevel, PDF_SIZE_BAD, PDF_SIZE_WARN, type BinInfo, type CompileSummary, type Identity, type ProjectSettings, type ServerEvent } from '@shared/protocol.ts';
-import { CodeEditor } from './codeEditor.ts';
+import { CodeEditor, type SyncClick } from './codeEditor.ts';
 import { FileTree } from './tree.ts';
 import { HistoryView } from './historyView.ts';
-import { Viewer, type FigureClick, type PdfPin, type SlowPage } from './viewer.ts';
+import { Viewer, type FigureClick, type PdfPin, type SlowPage, type SyncBox, type SyncJumpDetail } from './viewer.ts';
 import { Comments } from './comments.ts';
 import { Chat } from './chat.ts';
 import { authorRuns } from '@shared/provenance.ts';
@@ -174,7 +174,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
   });
   const viewer = new Viewer({
     project: () => project,
-    onJumpToSource: (file, line) => openFile(file, line),
+    onJumpToSource: (file, line, detail) => openFile(file, line, detail ? { sync: detail } : undefined),
     onCloseFile: () => tree.setViewing(null),
     onSyncFromCursor: () => void syncToPdf(),
     onPinClick: (id, rect) => comments.openThread(id, rect),
@@ -194,7 +194,11 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
     if (!at) return;
     const source = texts.get(at.file)?.toString();
     const include = source ? findInclude(source, at.line, click.index, click.count) : null;
-    if (!include) { openFile(at.file, at.line); return; }
+    if (!include) {
+      if (at.boxes.length) void viewer.revealInPdf(click.page, click.y, { boxes: at.boxes });
+      openFile(at.file, at.line, { sync: {} });
+      return;
+    }
     const files = [...texts.keys(), ...bins.keys()];
     const graphic = resolveGraphic(include.name, files, graphicsPaths([...texts.values()].map((t) => t.toString())));
     menuAt(click.clientX, click.clientY, [
@@ -204,8 +208,12 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
         title: graphic ? `Show ${graphic}` : `No file in the project matches "${include.name}"`,
         onclick: () => graphic && openFile(graphic),
       }, 'Jump into figure'),
-      h('button', { onclick: () => openFile(at.file, include.line) },
-        'Jump to where it is included', h('span', { class: 'hint' }, `${at.file.split('/').pop()}:${include.line}`)),
+      h('button', {
+        onclick: () => {
+          if (at.boxes.length) void viewer.revealInPdf(click.page, click.y, { boxes: at.boxes });
+          openFile(at.file, include.line, { sync: {} });
+        },
+      }, 'Jump to where it is included', h('span', { class: 'hint' }, `${at.file.split('/').pop()}:${include.line}`)),
     ]);
   }
 
@@ -550,7 +558,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
     tree.select(null);
   }
 
-  function openFile(path: string, line?: number): void {
+  function openFile(path: string, line?: number, opts?: { sync?: SyncJumpDetail }): void {
     if (historyView) closeHistory();
     const ytext = texts.get(path);
     if (!ytext) {
@@ -560,6 +568,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
       tree.setViewing(path);
       return;
     }
+    if (!opts?.sync) viewer.clearSync();
     if (currentPath !== path) {
       current?.destroy();
       // Our caret leaves the old file before it appears in the new one.
@@ -578,7 +587,8 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
         },
         onCursor: (l, c) => { statusCursor.textContent = `Ln ${l}, Col ${c}`; },
         onCompile: () => void runCompile(),
-        onSyncToPdf: (line) => void syncToPdf(line),
+        onSyncToPdf: (target) => void syncToPdf(target),
+        onSyncFromPdf: () => void viewer.syncFromPdf(),
         onComment: (from, to, rect) => {
           const quote = ytext.toString().slice(from, to);
           comments.compose(path, from, to, quote, rect, () => current?.view.focus());
@@ -604,8 +614,13 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
       url.searchParams.set('file', path);
       history.replaceState(null, '', url);
     }
-    if (line) setTimeout(() => current?.goToLine(line), 0);
-    else current!.view.focus();
+    if (line) {
+      const sync = opts?.sync;
+      setTimeout(() => {
+        if (sync) current?.goToSyncTarget(line, sync.word, sync.contextWords);
+        else current?.goToLine(line);
+      }, 0);
+    } else current!.view.focus();
   }
 
   // An open file deleted or renamed elsewhere.
@@ -739,16 +754,27 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
   }
 
   /**
-   * Show a source line in the PDF: the cursor's (Ctrl+Alt+→), or a
-   * double-clicked one — which stays quiet where the PDF has nothing, since
-   * double-clicking is also how people select a word.
+   * Show a source line (and its exact word) in the PDF and highlight both sides:
+   * triggered by Ctrl+Alt+→, the ⇢ toolbar button, or double-clicking in the
+   * editor (which stays quiet where the PDF has nothing, since double-clicking
+   * also selects a word).
    */
-  async function syncToPdf(clicked?: number): Promise<void> {
+  async function syncToPdf(clicked?: SyncClick): Promise<void> {
     if (!current || !currentPath) return;
-    const line = clicked ?? current.currentLine();
-    const r = await api<{ page: number | null; y?: number }>('GET', `/api/synctex/view?project=${encodeURIComponent(project)}&file=${encodeURIComponent(currentPath)}&line=${line}`);
-    if (r.page) viewer.revealInPdf(r.page, r.y ?? 0);
-    else if (clicked === undefined) toast('No position in the PDF for this line (compile first).');
+    const editorRef = current;
+    const target = clicked ?? editorRef.currentSyncContext();
+    const r = await api<{ page: number | null; x?: number; y?: number; boxes?: SyncBox[] }>(
+      'GET',
+      `/api/synctex/view?project=${encodeURIComponent(project)}&file=${encodeURIComponent(currentPath)}&line=${target.line}&col=${target.col}`,
+    );
+    if (r.page) {
+      if (current === editorRef) {
+        editorRef.setSyncHighlight({ line: target.line, from: target.from, to: target.to });
+      }
+      void viewer.revealInPdf(r.page, r.y ?? 0, { boxes: r.boxes, word: target.word, phrase: target.phrase });
+    } else if (clicked === undefined) {
+      toast('No position in the PDF for this line (compile first).');
+    }
   }
 
   compileBtn.addEventListener('click', () => void runCompile());
@@ -1078,6 +1104,13 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && !e.defaultPrevented) {
       if (lastPane === 'viewer' && viewer.pdfLoaded) { e.preventDefault(); viewer.openFind(); }
       else if (current) { e.preventDefault(); current.openSearch(); }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && e.key === 'ArrowLeft' && !e.defaultPrevented) {
+      if (viewer.pdfLoaded) { e.preventDefault(); void viewer.syncFromPdf(); }
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      viewer.clearSync();
+      current?.clearSyncHighlight();
     }
   });
   let lastPane: 'editor' | 'viewer' = 'editor';

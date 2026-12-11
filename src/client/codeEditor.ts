@@ -22,6 +22,7 @@ import { latexSupport, type LatexProject } from './latex.ts';
 import { spellcheck } from './spellcheck.ts';
 import { isDark, THEME_EVENT } from './ui.ts';
 import { isProseFile } from '@shared/prose.ts';
+import { extractLatexContext, findWordInLatexLine } from '@shared/syncMatch.ts';
 
 /**
  * A CodeMirror view bound to one Y.Text. Remote carets and selections come
@@ -59,22 +60,70 @@ export function themeMode(): Extension {
   ];
 }
 
-// Flash a line after a jump (from the log, SyncTeX, or following someone).
-const flashEffect = StateEffect.define<number>();
+// Flash a line after a jump (from the log or following someone).
+const flashEffect = StateEffect.define<number | null>();
 const flashField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(deco, tr) {
     deco = deco.map(tr.changes);
     for (const e of tr.effects) {
       if (e.is(flashEffect)) {
-        const line = tr.state.doc.line(Math.max(1, Math.min(e.value, tr.state.doc.lines)));
-        deco = Decoration.set([Decoration.line({ class: 'cm-flash-line' }).range(line.from)]);
+        if (e.value === null) deco = Decoration.none;
+        else {
+          const line = tr.state.doc.line(Math.max(1, Math.min(e.value, tr.state.doc.lines)));
+          deco = Decoration.set([Decoration.line({ class: 'cm-flash-line' }).range(line.from)]);
+        }
       }
     }
     return deco;
   },
   provide: (f) => EditorView.decorations.from(f),
 });
+
+// Bidirectional SyncTeX correspondence highlight: marks the synced line and,
+// when a word matched, the exact word inside it. Clears on document edits.
+interface SyncHighlightState {
+  line: number;
+  from?: number;
+  to?: number;
+  seq: number;
+}
+const setSyncHighlightEffect = StateEffect.define<SyncHighlightState | null>();
+const syncHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    if (tr.docChanged) deco = Decoration.none;
+    for (const e of tr.effects) {
+      if (e.is(setSyncHighlightEffect)) {
+        if (!e.value) { deco = Decoration.none; continue; }
+        const doc = tr.state.doc;
+        const line = doc.line(Math.max(1, Math.min(e.value.line, doc.lines)));
+        const items = [
+          Decoration.line({
+            class: `cm-sync-line ${e.value.seq % 2 === 0 ? 'cm-sync-pulse-a' : 'cm-sync-pulse-b'}`,
+          }).range(line.from),
+        ];
+        const from = e.value.from;
+        const to = e.value.to;
+        if (from !== undefined && to !== undefined && from >= 0 && to > from && to <= doc.length) {
+          items.push(Decoration.mark({ class: 'cm-sync-word' }).range(from, to));
+        }
+        deco = Decoration.set(items, true);
+      }
+    }
+    return deco;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+export interface SyncClick {
+  line: number;
+  col: number;
+  word: string;
+  phrase: string;
+  from?: number;
+  to?: number;
+}
 
 // ------------------------------------------------------------ comments
 
@@ -232,8 +281,10 @@ export interface CodeEditorOptions {
   awareness: Awareness;
   onCursor: (line: number, col: number) => void;
   onCompile: () => void;
-  /** Show the cursor's line (or `line`, double-clicked) in the PDF. */
-  onSyncToPdf: (line?: number) => void;
+  /** Show the cursor's line (or double-clicked position) in the PDF. */
+  onSyncToPdf: (target?: SyncClick) => void;
+  /** Jump from the current PDF selection/position back to source. */
+  onSyncFromPdf?: () => void;
   readOnly?: boolean;
   /** The rest of the project, for completing labels, citations and files. */
   project?: Omit<LatexProject, 'path'>;
@@ -308,6 +359,7 @@ export class CodeEditor {
         // so viewers can still select text to comment on.
         EditorState.readOnly.of(Boolean(opts.readOnly)),
         flashField,
+        syncHighlightField,
         authorsField,
         commentsField,
         commentTooltip(() => this.startComment()),
@@ -319,10 +371,10 @@ export class CodeEditor {
             }
             return false;
           },
-          // Double-click still selects the word, and also shows it in the PDF.
+          // Double-click still selects the word, and also shows its correspondence in the PDF.
           dblclick: (e, view) => {
             const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
-            if (pos !== null) opts.onSyncToPdf(view.state.doc.lineAt(pos).number);
+            if (pos !== null) opts.onSyncToPdf(this.syncContextAt(pos));
             return false;
           },
         }),
@@ -332,6 +384,7 @@ export class CodeEditor {
           { key: 'Mod-s', preventDefault: true, run: () => { opts.onCompile(); return true; } },
           { key: 'Mod-Enter', preventDefault: true, run: () => { opts.onCompile(); return true; } },
           { key: 'Mod-Alt-ArrowRight', preventDefault: true, run: () => { opts.onSyncToPdf(); return true; } },
+          { key: 'Mod-Alt-ArrowLeft', preventDefault: true, run: () => { opts.onSyncFromPdf?.(); return true; } },
           { key: 'Mod-Alt-m', preventDefault: true, run: () => { this.startComment(); return true; } },
           ...closeBracketsKeymap,
           ...yUndoManagerKeymap,
@@ -391,8 +444,96 @@ export class CodeEditor {
     this.view.dispatch({ effects: setCommentsEffect.of(marks) });
   }
 
+  private flashTimer: number | undefined;
+  private syncSeq = 0;
+
+  private scheduleFlashClear(): void {
+    window.clearTimeout(this.flashTimer);
+    this.flashTimer = window.setTimeout(() => {
+      this.view.dispatch({ effects: flashEffect.of(null) });
+    }, 1500);
+  }
+
   currentLine(): number {
     return this.view.state.doc.lineAt(this.view.state.selection.main.head).number;
+  }
+
+  syncContextAt(pos: number): SyncClick {
+    const doc = this.view.state.doc;
+    const clamped = Math.max(0, Math.min(pos, doc.length));
+    const docLine = doc.lineAt(clamped);
+    const col = clamped - docLine.from;
+    const { word, phrase } = extractLatexContext(docLine.text, col);
+    let from: number | undefined;
+    let to: number | undefined;
+    if (word) {
+      const m = findWordInLatexLine(docLine.text, word, phrase.split(/\s+/));
+      if (m) {
+        // Prefer the exact occurrence containing `col` if the word appears more than once.
+        let at = docLine.text.indexOf(word);
+        let picked = m;
+        while (at >= 0) {
+          if (col >= at && col <= at + word.length) {
+            picked = { from: at, to: at + word.length };
+            break;
+          }
+          at = docLine.text.indexOf(word, at + 1);
+        }
+        from = docLine.from + picked.from;
+        to = docLine.from + picked.to;
+      }
+    }
+    return { line: docLine.number, col, word, phrase, from, to };
+  }
+
+  currentSyncContext(): SyncClick {
+    return this.syncContextAt(this.view.state.selection.main.head);
+  }
+
+  setSyncHighlight(target: { line: number; from?: number; to?: number } | null): void {
+    if (!target) {
+      this.view.dispatch({ effects: setSyncHighlightEffect.of(null) });
+      return;
+    }
+    this.view.dispatch({
+      effects: setSyncHighlightEffect.of({ ...target, seq: ++this.syncSeq }),
+    });
+  }
+
+  clearSyncHighlight(): void {
+    this.setSyncHighlight(null);
+  }
+
+  /** Jump to a SyncTeX target line, pinpointing the clicked PDF word when present. */
+  goToSyncTarget(line: number, word?: string, contextWords?: string[], focus = true): void {
+    const doc = this.view.state.doc;
+    const clampedLine = Math.max(1, Math.min(line, doc.lines));
+    let targetLine = doc.line(clampedLine);
+    let match: { from: number; to: number } | null = null;
+    if (word) {
+      // Check the SyncTeX line first, then immediate neighbors (TeX occasionally
+      // attributes a wrapped paragraph or macro argument to ±1 line).
+      for (const delta of [0, -1, 1]) {
+        const n = clampedLine + delta;
+        if (n < 1 || n > doc.lines) continue;
+        const candidate = doc.line(n);
+        const found = findWordInLatexLine(candidate.text, word, contextWords);
+        if (found) {
+          targetLine = candidate;
+          match = { from: candidate.from + found.from, to: candidate.from + found.to };
+          break;
+        }
+      }
+    }
+    const anchor = match ? match.from : targetLine.from;
+    this.view.dispatch({
+      selection: { anchor },
+      effects: [
+        EditorView.scrollIntoView(anchor, { y: 'center' }),
+        setSyncHighlightEffect.of({ line: targetLine.number, from: match?.from, to: match?.to, seq: ++this.syncSeq }),
+      ],
+    });
+    if (focus) this.view.focus();
   }
 
   /** The file's search bar (what Ctrl+F opens inside the editor). */
@@ -408,6 +549,7 @@ export class CodeEditor {
       selection: { anchor: target.from },
       effects: [EditorView.scrollIntoView(target.from, { y: 'center' }), flashEffect.of(target.number)],
     });
+    this.scheduleFlashClear();
     if (focus) this.view.focus();
   }
 
@@ -422,6 +564,7 @@ export class CodeEditor {
       selection: { anchor: a },
       effects: [EditorView.scrollIntoView(b > a ? a : a, { y: 'center' }), flashEffect.of(this.view.state.doc.lineAt(a).number)],
     });
+    this.scheduleFlashClear();
     this.view.focus();
   }
 
@@ -429,9 +572,11 @@ export class CodeEditor {
     const clamped = Math.max(0, Math.min(pos, this.view.state.doc.length));
     const line = this.view.state.doc.lineAt(clamped).number;
     this.view.dispatch({ effects: [EditorView.scrollIntoView(clamped, { y: 'center' }), flashEffect.of(line)] });
+    this.scheduleFlashClear();
   }
 
   destroy(): void {
+    window.clearTimeout(this.flashTimer);
     this.view.destroy();
     this.undo.destroy();
   }

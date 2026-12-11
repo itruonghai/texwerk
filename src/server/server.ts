@@ -9,7 +9,8 @@ import { extname, join, resolve } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { cleanPath, cleanProjectId, cleanProjectName } from '../shared/files.ts';
 import { BRIDGE_HEADER, CLOSE_SIGN_IN_EXPIRED, type Identity, type ProjectSettings } from '../shared/protocol.ts';
-import { setupCompileSandbox, synctex } from './compile.ts';
+import { setupCompileSandbox } from './compile.ts';
+import { syncEdit, syncView } from './synctex.ts';
 import * as gitOps from './git.ts';
 import { resolveIdentity, type AccessConfig } from './identity.ts';
 import {
@@ -912,23 +913,17 @@ export async function startServer(options: ServerOptions) {
       const page = Number(url.searchParams.get('page'));
       const x = Number(url.searchParams.get('x'));
       const y = Number(url.searchParams.get('y'));
-      const out = await synctex(project.dir, ['edit', '-o', `${page}:${x}:${y}:${project.lastPdf}`]);
-      const input = /^Input:(.*)$/m.exec(out)?.[1];
-      const line = Number(/^Line:(\d+)/m.exec(out)?.[1] ?? 0);
-      if (!input) return json(response, 200, { file: null });
-      const rel = project.relative(resolve(project.dir, input));
-      return json(response, 200, { file: rel.startsWith('..') ? null : rel.replace(/^\.\//, ''), line });
+      const hit = await syncEdit(project.dir, project.lastPdf, page, x, y);
+      return json(response, 200, hit ?? { file: null });
     }
 
     if (path === '/api/synctex/view') {
       if (!project.lastPdf) return json(response, 200, { page: null });
       const file = bodyPath(url.searchParams.get('file'));
       const line = Number(url.searchParams.get('line'));
-      const out = await synctex(project.dir, ['view', '-i', `${line}:0:${join(project.dir, file)}`, '-o', project.lastPdf]);
-      const page = Number(/^Page:(\d+)/m.exec(out)?.[1] ?? 0);
-      const y = Number(/^y:([\d.]+)/m.exec(out)?.[1] ?? 0);
-      const x = Number(/^x:([\d.]+)/m.exec(out)?.[1] ?? 0);
-      return json(response, 200, page ? { page, x, y } : { page: null });
+      const col = Number(url.searchParams.get('col') ?? 0);
+      const hit = await syncView(project.dir, project.lastPdf, file, line, col);
+      return json(response, 200, hit ?? { page: null });
     }
 
     if (path === '/api/comments' && method === 'GET') {

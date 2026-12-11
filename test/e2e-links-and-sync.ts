@@ -33,6 +33,8 @@ const MAIN = String.raw`\documentclass[twocolumn]{article}
 
 Here is the commented sentence about focal stacks.
 
+Another sentence mentioning kaleidoscope in the PDF.
+
 \lipsum[7-12]
 \end{document}
 `;
@@ -92,16 +94,40 @@ try {
     await api('POST', `/api/comments${q}`, { op: 'reopen', id });
   });
 
-  await check('double-clicking a word shows it in the PDF', async () => {
+  await check('double-clicking a word in TeX highlights both sides and pinpoints the PDF word', async () => {
     await page.goto(`${origin}/${q}&file=main.tex`);
     await page.waitForSelector('.cm-content');
     await page.locator('.viewer-tabs .tab', { hasText: 'Comments' }).click();
     await page.waitForTimeout(500);
     await page.locator('.cm-line', { hasText: 'commented sentence' }).getByText('focal', { exact: false }).first().dblclick();
     await page.waitForSelector('.pdf-marker', { timeout: 5000 });
+    await page.waitForSelector('.pdf-sync-word', { timeout: 5000 });
+    await page.waitForSelector('.cm-sync-line', { timeout: 5000 });
     assert.equal(await page.locator('.viewer-tabs .tab.active').textContent(), 'PDF');
+    // Column-scoped: the highlight box in a two-column document is less than half the page width.
+    const boxWidthPct = await page.locator('.pdf-sync-box').first().evaluate((el) => parseFloat((el as HTMLElement).style.width));
+    assert.ok(boxWidthPct > 15 && boxWidthPct < 55, `sync box should be column-scoped, got width=${boxWidthPct}%`);
     const selected = await page.evaluate(() => getSelection()?.toString() ?? '');
     assert.ok(selected.length > 0, 'the double-click still selects the word');
+  });
+
+  await check('double-clicking a word in the PDF jumps to exact source word and highlights both sides', async () => {
+    await page.goto(`${origin}/${q}&file=other.tex`);
+    await page.waitForSelector('.cm-content');
+    await page.waitForSelector('.textLayer span', { timeout: 10000 });
+    const span = page.locator('.textLayer span', { hasText: 'kaleidoscope' }).first();
+    await span.scrollIntoViewIfNeeded();
+    await span.dblclick();
+    await page.waitForFunction(() => document.querySelector('.pane .path')?.textContent === 'main.tex', { timeout: 5000 });
+    await page.waitForSelector('.cm-sync-line', { timeout: 5000 });
+    await page.waitForSelector('.cm-sync-word', { timeout: 5000 });
+    await page.waitForSelector('.pdf-sync-box', { timeout: 5000 });
+    await page.waitForSelector('.pdf-sync-word', { timeout: 5000 });
+    const matched = await page.locator('.cm-sync-word').first().textContent();
+    assert.ok(matched && matched.length >= 3, `expected matched source word highlight, got ${matched}`);
+    // Escape clears correspondence highlights on both sides.
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.pdf-sync-box') && !document.querySelector('.cm-sync-line'), { timeout: 3000 });
   });
 } finally {
   await browser.close();

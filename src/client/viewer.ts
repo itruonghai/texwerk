@@ -156,9 +156,22 @@ function figureBoxes(fnArray: number[], argsArray: unknown[][]): Array<[number, 
   return boxes;
 }
 
+export interface SyncBox {
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SyncJumpDetail {
+  word?: string;
+  contextWords?: string[];
+}
+
 export interface ViewerOptions {
   project: () => string;
-  onJumpToSource: (file: string, line: number) => void;
+  onJumpToSource: (file: string, line: number, detail?: SyncJumpDetail) => void;
   onCloseFile: () => void;
   onSyncFromCursor: () => void;
   onPinClick: (id: string, rect: DOMRect) => void;
@@ -458,6 +471,8 @@ class PdfView {
     for (const p of pages) this.observer.observe(p.el);
     void old?.destroy();
     this.found = [];
+    this.syncBoxes = [];
+    this.syncWord = null;
     this.drawPins();
     this.onZoom?.();
     return true;
@@ -613,15 +628,224 @@ class PdfView {
     return { x: (hit.x0 + hit.x1) / 2, y: (hit.y0 + hit.y1) / 2, index: Math.max(0, row.indexOf(hit)), count: row.length };
   }
 
-  /** Scroll to a SyncTeX position (PDF points from the page's top-left). */
-  reveal(page: number, y: number): void {
+  private syncBoxes: SyncBox[] = [];
+  private syncWord: SyncBox | null = null;
+
+  /**
+   * Read the printed word (and its surrounding words + bounding box) at a point
+   * on `pageNumber` (PDF points from top-left). Used on PDF double-click so the
+   * editor can pinpoint the exact clicked word inside a multi-sentence LaTeX line.
+   */
+  async textAtPoint(pageNumber: number, x: number, y: number): Promise<{ word: string; contextWords: string[]; box?: SyncBox } | null> {
+    const selected = this.selectedText();
+    const selWord = selected && !/\s/.test(selected)
+      ? selected.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+      : '';
+    const items = await this.pageText(pageNumber);
+    if (!items.length) return selWord ? { word: selWord, contextWords: [] } : null;
+
+    // Find the text run closest to (x, y).
+    let bestRun: TextRun | null = null;
+    let bestDist = Infinity;
+    for (const run of items) {
+      if (!run.str.trim()) continue;
+      const dy = y < run.top - 2 ? run.top - 2 - y : y > run.top + run.size + 4 ? y - (run.top + run.size + 4) : 0;
+      const dx = x < run.x - 3 ? run.x - 3 - x : x > run.x + run.width + 3 ? x - (run.x + run.width + 3) : 0;
+      const d = dy * 4 + dx;
+      if (d < bestDist) {
+        bestDist = d;
+        bestRun = run;
+      }
+    }
+    if (!bestRun || bestDist > 24) {
+      return selWord ? { word: selWord, contextWords: [] } : null;
+    }
+
+    // Collect runs on roughly the same visual line & column for surrounding context.
+    const sameLine = items
+      .filter((r) => r.str.trim() && Math.abs(r.top - bestRun!.top) <= Math.max(6, bestRun!.size * 0.85) && Math.abs(r.x - bestRun!.x) < 260)
+      .sort((a, b) => a.x - b.x);
+    const lineWords = sameLine.map((r) => r.str).join(' ').match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) ?? [];
+
+    // Locate the clicked word inside `bestRun`.
+    const perChar = bestRun.width / Math.max(1, bestRun.str.length);
+    const charAt = Math.max(0, Math.min(bestRun.str.length, Math.round((x - bestRun.x) / Math.max(0.1, perChar))));
+    let word = '';
+    let wordBox: SyncBox | undefined;
+    for (const m of bestRun.str.matchAll(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)) {
+      const start = m.index!;
+      const end = start + m[0].length;
+      if (charAt >= start - 1 && charAt <= end + 1) {
+        word = m[0];
+        wordBox = {
+          page: pageNumber,
+          x: bestRun.x + start * perChar,
+          y: bestRun.top - 1,
+          width: Math.max(4, m[0].length * perChar),
+          height: bestRun.size + 2,
+        };
+        break;
+      }
+    }
+    if (!word && selWord) {
+      word = selWord;
+      wordBox = {
+        page: pageNumber,
+        x: bestRun.x,
+        y: bestRun.top - 1,
+        width: Math.max(8, bestRun.width),
+        height: bestRun.size + 2,
+      };
+    }
+    return word ? { word, contextWords: lineWords, box: wordBox } : null;
+  }
+
+  /**
+   * Pinpoint `word` (optionally disambiguated by `phrase`) inside the given
+   * SyncTeX boxes on `pageNumber`, scoped to the boxes' column and vertical span.
+   */
+  async locateWordInBoxes(pageNumber: number, boxes: SyncBox[], word: string, phrase?: string): Promise<SyncBox | null> {
+    const cleanWord = word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    if (cleanWord.length < 2) return null;
+    const onPage = boxes.filter((b) => b.page === pageNumber);
+    if (!onPage.length) return null;
+    const minX = Math.min(...onPage.map((b) => b.x)) - 12;
+    const maxX = Math.max(...onPage.map((b) => b.x + b.width)) + 12;
+    const minY = Math.min(...onPage.map((b) => b.y)) - 14;
+    const maxY = Math.max(...onPage.map((b) => b.y + b.height)) + 14;
+
+    const allItems = await this.pageText(pageNumber);
+    const items = allItems.filter((r) =>
+      r.str.trim()
+      && r.x + r.width >= minX && r.x <= maxX
+      && r.top + r.size >= minY && r.top <= maxY,
+    );
+    if (!items.length) return null;
+
+    let text = '';
+    const starts: number[] = [];
+    for (const item of items) {
+      starts.push(text.length);
+      text += item.str + (item.eol ? ' ' : ' ');
+    }
+    const esc = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const wordRe = new RegExp(`(?<![\\p{L}\\p{N}])${[...cleanWord].map(esc).join('(?:-\\s*)?')}(?![\\p{L}\\p{N}])`, 'giu');
+    const phraseTokens = new Set(
+      (phrase ?? '').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu)?.filter((w) => w !== cleanWord.toLowerCase()) ?? [],
+    );
+
+    let best: { box: SyncBox; score: number } | null = null;
+    for (const m of text.matchAll(wordRe)) {
+      const from = m.index!;
+      const to = from + m[0].length;
+      // Score against neighboring words from `phrase`.
+      let score = 1;
+      if (phraseTokens.size) {
+        const ctx = text.slice(Math.max(0, from - 45), Math.min(text.length, to + 45)).toLowerCase();
+        for (const t of phraseTokens) if (ctx.includes(t)) score += 3;
+      }
+      // Compute box across the first run containing the match.
+      for (let i = 0; i < items.length; i++) {
+        const run = items[i];
+        const a = Math.max(from, starts[i]) - starts[i];
+        const b = Math.min(to, starts[i] + run.str.length) - starts[i];
+        if (b <= a) continue;
+        const perChar = run.width / Math.max(1, run.str.length);
+        const box: SyncBox = {
+          page: pageNumber,
+          x: run.x + a * perChar,
+          y: run.top - 1,
+          width: Math.max(4, (b - a) * perChar),
+          height: run.size + 2,
+        };
+        if (!best || score > best.score) best = { box, score };
+        break;
+      }
+    }
+    return best?.box ?? null;
+  }
+
+  /**
+   * Show bidirectional SyncTeX correspondence boxes (and optional exact word
+   * focus box) in percent of the page so zoom/resize keeps them aligned.
+   */
+  showSync(page: number, y: number, boxes: SyncBox[], focusBox: SyncBox | null = null, scroll = true): void {
     const p = this.pages[page - 1];
     if (!p) return;
-    const top = p.el.offsetTop + y * this.scale;
-    this.scroll.scrollTo({ top: top - this.scroll.clientHeight / 3, behavior: 'smooth' });
-    const marker = h('div', { class: 'pdf-marker', style: `top:${y * this.scale - 14}px` });
-    p.el.append(marker);
-    setTimeout(() => marker.remove(), 2000);
+    this.syncBoxes = boxes.length ? boxes : [{ page, x: 0, y: Math.max(0, y - 12), width: p.width, height: 16 }];
+    this.syncWord = focusBox;
+    this.drawSync();
+    if (scroll) {
+      const anchor = focusBox ?? this.syncBoxes.find((b) => b.page === page) ?? this.syncBoxes[0];
+      const ap = this.pages[anchor.page - 1] ?? p;
+      const top = ap.el.offsetTop + anchor.y * this.scale;
+      const left = ap.el.offsetLeft + anchor.x * this.scale;
+      const scrollOpts: ScrollToOptions = { top: Math.max(0, top - this.scroll.clientHeight / 3), behavior: 'smooth' };
+      if (this.scroll.scrollWidth > this.scroll.clientWidth + 4) {
+        scrollOpts.left = Math.max(0, left - this.scroll.clientWidth / 4);
+      }
+      this.scroll.scrollTo(scrollOpts);
+    }
+  }
+
+  clearSync(): void {
+    this.syncBoxes = [];
+    this.syncWord = null;
+    for (const el of this.pagesEl.querySelectorAll('.pdf-sync-box, .pdf-sync-word, .pdf-marker')) el.remove();
+  }
+
+  private drawSync(): void {
+    for (const el of this.pagesEl.querySelectorAll('.pdf-sync-box, .pdf-sync-word, .pdf-marker')) el.remove();
+    this.syncBoxes.forEach((b, idx) => {
+      const p = this.pages[b.page - 1];
+      if (!p) return;
+      p.el.append(h('div', {
+        class: idx === 0 ? 'pdf-sync-box pdf-marker' : 'pdf-sync-box',
+        style: `left:${(b.x / p.width) * 100}%;top:${(b.y / p.height) * 100}%;width:${(b.width / p.width) * 100}%;height:${(b.height / p.height) * 100}%`,
+      }));
+    });
+    if (this.syncWord) {
+      const w = this.syncWord;
+      const p = this.pages[w.page - 1];
+      if (p) {
+        p.el.append(h('div', {
+          class: 'pdf-sync-word',
+          style: `left:${(w.x / p.width) * 100}%;top:${(w.y / p.height) * 100}%;width:${(w.width / p.width) * 100}%;height:${(w.height / p.height) * 100}%`,
+        }));
+      }
+    }
+  }
+
+  /** Point in PDF coordinates for the current text selection, or the center of the visible viewport. */
+  selectionOrViewportPoint(): { page: number; x: number; y: number } | null {
+    if (!this.pages.length) return null;
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && sel.anchorNode && this.pagesEl.contains(sel.anchorNode)) {
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      const pageEl = (sel.anchorNode.nodeType === 1 ? sel.anchorNode as Element : sel.anchorNode.parentElement)?.closest('.pdf-page') as HTMLElement | null;
+      if (pageEl && rect.width + rect.height > 0) {
+        const idx = Number(pageEl.dataset.index);
+        const pr = pageEl.getBoundingClientRect();
+        return {
+          page: idx + 1,
+          x: (rect.left + rect.width / 2 - pr.left) / this.scale,
+          y: (rect.top + rect.height / 2 - pr.top) / this.scale,
+        };
+      }
+    }
+    const midY = this.scroll.scrollTop + this.scroll.clientHeight / 3;
+    const idx = Math.max(0, this.pages.findIndex((p) => p.el.offsetTop + p.el.offsetHeight >= midY));
+    const p = this.pages[idx] ?? this.pages[0];
+    return {
+      page: idx + 1,
+      x: p.width / 3,
+      y: Math.max(20, Math.min(p.height - 20, (midY - p.el.offsetTop) / this.scale)),
+    };
+  }
+
+  /** Scroll to a SyncTeX position (PDF points from the page's top-left). */
+  reveal(page: number, y: number, boxes: SyncBox[] = []): void {
+    this.showSync(page, y, boxes, null, true);
   }
 }
 
@@ -801,21 +1025,48 @@ export class Viewer {
     return this.tab === 'file' ? this.file?.path ?? null : null;
   }
 
-  revealInPdf(page: number, y: number): void {
+  private syncToken = 0;
+
+  async revealInPdf(page: number, y: number, opts?: { boxes?: SyncBox[]; word?: string; phrase?: string }): Promise<void> {
+    const token = ++this.syncToken;
     this.showTab('pdf');
-    this.pdf.reveal(page, y);
+    const boxes = opts?.boxes ?? [];
+    this.pdf.showSync(page, y, boxes, null, true);
+    if (opts?.word && boxes.length) {
+      const focus = await this.pdf.locateWordInBoxes(page, boxes, opts.word, opts.phrase);
+      if (token === this.syncToken && focus) {
+        this.pdf.showSync(page, y, boxes, focus, true);
+      }
+    }
   }
 
-  /** The source line SyncTeX gives for a point in the compiled PDF. */
-  async sourceAt(page: number, x: number, y: number): Promise<{ file: string; line: number } | null> {
+  clearSync(): void {
+    this.syncToken++;
+    this.pdf.clearSync();
+  }
+
+  /** The source line (and corresponding PDF boxes) SyncTeX gives for a point in the compiled PDF. */
+  async sourceAt(page: number, x: number, y: number): Promise<{ file: string; line: number; column?: number; boxes: SyncBox[] } | null> {
     const r = await fetch(withName(`/api/synctex/edit?project=${encodeURIComponent(this.opts.project())}&page=${page}&x=${x}&y=${y}`));
-    const data = await r.json() as { file: string | null; line?: number };
-    return data.file && data.line ? { file: data.file, line: data.line } : null;
+    const data = await r.json() as { file: string | null; line?: number; column?: number; boxes?: SyncBox[] };
+    return data.file && data.line ? { file: data.file, line: data.line, column: data.column, boxes: data.boxes ?? [] } : null;
   }
 
-  private async syncToSource(page: number, x: number, y: number): Promise<void> {
+  async syncToSource(page: number, x: number, y: number): Promise<boolean> {
+    const token = ++this.syncToken;
+    // Capture clicked word & context from the PDF text layer before awaiting network.
+    const textInfo = await this.pdf.textAtPoint(page, x, y);
     const at = await this.sourceAt(page, x, y);
-    if (at) this.opts.onJumpToSource(at.file, at.line);
+    if (token !== this.syncToken || !at) return false;
+    this.pdf.showSync(page, y, at.boxes, textInfo?.box ?? null, false);
+    this.opts.onJumpToSource(at.file, at.line, textInfo ? { word: textInfo.word, contextWords: textInfo.contextWords } : undefined);
+    return true;
+  }
+
+  async syncFromPdf(): Promise<boolean> {
+    const pt = this.pdf.selectionOrViewportPoint();
+    if (!pt) return false;
+    return this.syncToSource(pt.page, pt.x, pt.y);
   }
 
   private renderTabs(): void {
@@ -849,7 +1100,8 @@ export class Viewer {
     if (this.tab === 'pdf' && this.pdf.loaded) {
       tools.append(
         h('button', { class: `ghost icon${this.findOpen ? ' on' : ''}`, title: `Search the PDF (${MOD}+F)`, onclick: () => (this.findOpen ? this.closeFind() : this.openFind()) }, '⌕'),
-        h('button', { class: 'ghost icon', title: 'Go to the cursor position in the PDF (Ctrl+Alt+→)', onclick: () => this.opts.onSyncFromCursor() }, '⇢'),
+        h('button', { class: 'ghost icon', title: 'Show editor line in PDF (Ctrl+Alt+→, or double-click in editor)', onclick: () => this.opts.onSyncFromCursor() }, '⇢'),
+        h('button', { class: 'ghost icon', title: 'Show PDF location in editor (Ctrl+Alt+←, or double-click in PDF)', onclick: () => void this.syncFromPdf() }, '⇠'),
         h('button', { class: 'ghost icon', title: 'Zoom out', onclick: () => this.pdf.zoom(1 / 1.15) }, '−'),
         h('span', { class: 'zoom' }, this.pdf.fitWidth ? 'fit' : `${Math.round(this.pdf.scale * 100)}%`),
         h('button', { class: 'ghost icon', title: 'Zoom in', onclick: () => this.pdf.zoom(1.15) }, '+'),
