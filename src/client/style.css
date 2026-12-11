@@ -304,19 +304,39 @@ code { color: var(--cyan); }
 .cm-lint-line { background: rgb(247 118 142 / 8%); }
 .cm-flash-line { animation: flash 1.4s ease-out; }
 @keyframes flash { from { background: rgb(224 175 104 / 35%); } to { background: transparent; } }
-/* Bidirectional SyncTeX correspondence highlight (TeX <-> PDF). */
+/* Bidirectional SyncTeX correspondence highlight (TeX <-> PDF).
+   Stays crisp long enough to read both panes, then fades out smoothly;
+   any click, edit, or Escape clears it immediately. */
 .cm-sync-line {
-  background: rgb(224 175 104 / 18%) !important;
-  box-shadow: inset 3px 0 0 rgb(224 175 104 / 90%);
+  --sync-line-bg: rgb(224 175 104 / 20%);
+  --sync-line-peak: rgb(224 175 104 / 45%);
+  --sync-line-bar: rgb(224 175 104 / 90%);
+  background: var(--sync-line-bg) !important;
+  box-shadow: inset 3px 0 0 var(--sync-line-bar);
 }
-.cm-sync-line.cm-sync-pulse-a { animation: cm-sync-a 0.9s ease-out; }
-.cm-sync-line.cm-sync-pulse-b { animation: cm-sync-b 0.9s ease-out; }
-@keyframes cm-sync-a { from { background: rgb(224 175 104 / 45%); } to { background: rgb(224 175 104 / 18%); } }
-@keyframes cm-sync-b { from { background: rgb(224 175 104 / 45%); } to { background: rgb(224 175 104 / 18%); } }
+.cm-sync-line.cm-sync-pulse-a { animation: cm-sync-a 3.6s ease-out forwards; }
+.cm-sync-line.cm-sync-pulse-b { animation: cm-sync-b 3.6s ease-out forwards; }
+@keyframes cm-sync-a {
+  0% { background: var(--sync-line-peak); box-shadow: inset 3px 0 0 var(--sync-line-bar); }
+  15%, 68% { background: var(--sync-line-bg); box-shadow: inset 3px 0 0 var(--sync-line-bar); }
+  100% { background: transparent; box-shadow: inset 3px 0 0 transparent; }
+}
+@keyframes cm-sync-b {
+  0% { background: var(--sync-line-peak); box-shadow: inset 3px 0 0 var(--sync-line-bar); }
+  15%, 68% { background: var(--sync-line-bg); box-shadow: inset 3px 0 0 var(--sync-line-bar); }
+  100% { background: transparent; box-shadow: inset 3px 0 0 transparent; }
+}
 .cm-sync-word {
-  background: rgb(245 166 35 / 38%);
-  border-bottom: 2px solid rgb(245 166 35 / 95%);
+  --sync-word-bg: rgb(245 166 35 / 38%);
+  --sync-word-bar: rgb(245 166 35 / 95%);
+  background: var(--sync-word-bg);
+  border-bottom: 2px solid var(--sync-word-bar);
   border-radius: 2px;
+  animation: cm-sync-word-fade 3.6s ease-out forwards;
+}
+@keyframes cm-sync-word-fade {
+  0%, 68% { background: var(--sync-word-bg); border-bottom-color: var(--sync-word-bar); }
+  100% { background: transparent; border-bottom-color: transparent; }
 }
 
 /* ---------------------------------------------------------------- comments */
@@ -520,7 +540,7 @@ code { color: var(--cyan); }
   border-radius: 2px;
   mix-blend-mode: multiply;
   pointer-events: none;
-  animation: pdf-sync-arrive 0.9s ease-out;
+  animation: pdf-sync-arrive 3.6s ease-out forwards;
 }
 .pdf-sync-word {
   position: absolute;
@@ -530,15 +550,17 @@ code { color: var(--cyan); }
   border-radius: 2px;
   mix-blend-mode: multiply;
   pointer-events: none;
-  animation: pdf-sync-word-arrive 0.9s ease-out;
+  animation: pdf-sync-word-arrive 3.6s ease-out forwards;
 }
 @keyframes pdf-sync-arrive {
-  from { background: rgb(255 170 0 / 55%); }
-  to { background: rgb(255 190 50 / 24%); }
+  0% { background: rgb(255 170 0 / 55%); opacity: 1; }
+  15%, 68% { background: rgb(255 190 50 / 24%); opacity: 1; }
+  100% { background: rgb(255 190 50 / 24%); opacity: 0; }
 }
 @keyframes pdf-sync-word-arrive {
-  from { background: rgb(255 120 0 / 75%); transform: scale(1.06); }
-  to { background: rgb(255 152 0 / 45%); transform: scale(1); }
+  0% { background: rgb(255 120 0 / 75%); transform: scale(1.06); opacity: 1; }
+  15%, 68% { background: rgb(255 152 0 / 45%); transform: scale(1); opacity: 1; }
+  100% { background: rgb(255 152 0 / 45%); transform: scale(1); opacity: 0; }
 }
 .viewer-empty { display: grid; position: absolute; inset: 0; place-items: center; padding: 24px; color: var(--muted); text-align: center; }
 .viewer-empty .big { margin-bottom: 8px; color: var(--dim); font-size: 13px; }
@@ -1010,12 +1032,13 @@ button.busy { opacity: .75; cursor: progress; }
 [data-theme="light"] .cm-searchMatch { background: rgb(255 200 60 / 35%) !important; }
 [data-theme="light"] .cm-searchMatch-selected { background: rgb(255 170 0 / 50%) !important; }
 [data-theme="light"] .cm-sync-line {
-  background: rgb(255 196 64 / 24%) !important;
-  box-shadow: inset 3px 0 0 rgb(217 119 6 / 95%);
+  --sync-line-bg: rgb(255 196 64 / 24%);
+  --sync-line-peak: rgb(255 184 36 / 48%);
+  --sync-line-bar: rgb(217 119 6 / 95%);
 }
 [data-theme="light"] .cm-sync-word {
-  background: rgb(255 174 36 / 48%);
-  border-bottom-color: rgb(194 94 0 / 95%);
+  --sync-word-bg: rgb(255 174 36 / 48%);
+  --sync-word-bar: rgb(194 94 0 / 95%);
 }
 /* Author colours are pastels: dark letters read better on them here. */
 [data-theme="light"] .presence .person,

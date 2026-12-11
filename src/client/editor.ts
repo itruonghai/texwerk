@@ -172,9 +172,32 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
     getMainFile: () => settings.mainFile,
     setMainFile: (path) => void saveSettings({ mainFile: path }),
   });
+  // Correspondence highlight lifecycle: stays visible briefly while reading
+  // both panes, then fades out automatically; clicking, typing or Escape
+  // clears both sides right away.
+  let syncActive = false;
+  let syncShownAt = 0;
+  let syncFadeTimer: number | undefined;
+  function clearSyncHighlights(): void {
+    window.clearTimeout(syncFadeTimer);
+    syncFadeTimer = undefined;
+    syncActive = false;
+    viewer.clearSync();
+    current?.clearSyncHighlight();
+  }
+  function armSyncDismiss(): void {
+    syncActive = true;
+    syncShownAt = performance.now();
+    window.clearTimeout(syncFadeTimer);
+    syncFadeTimer = window.setTimeout(() => clearSyncHighlights(), 3650);
+  }
+
   const viewer = new Viewer({
     project: () => project,
-    onJumpToSource: (file, line, detail) => openFile(file, line, detail ? { sync: detail } : undefined),
+    onJumpToSource: (file, line, detail) => {
+      openFile(file, line, detail ? { sync: detail } : undefined);
+      if (detail) armSyncDismiss();
+    },
     onCloseFile: () => tree.setViewing(null),
     onSyncFromCursor: () => void syncToPdf(),
     onPinClick: (id, rect) => comments.openThread(id, rect),
@@ -197,6 +220,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
     if (!include) {
       if (at.boxes.length) void viewer.revealInPdf(click.page, click.y, { boxes: at.boxes });
       openFile(at.file, at.line, { sync: {} });
+      armSyncDismiss();
       return;
     }
     const files = [...texts.keys(), ...bins.keys()];
@@ -212,6 +236,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
         onclick: () => {
           if (at.boxes.length) void viewer.revealInPdf(click.page, click.y, { boxes: at.boxes });
           openFile(at.file, include.line, { sync: {} });
+          armSyncDismiss();
         },
       }, 'Jump to where it is included', h('span', { class: 'hint' }, `${at.file.split('/').pop()}:${include.line}`)),
     ]);
@@ -568,7 +593,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
       tree.setViewing(path);
       return;
     }
-    if (!opts?.sync) viewer.clearSync();
+    if (!opts?.sync) clearSyncHighlights();
     if (currentPath !== path) {
       current?.destroy();
       // Our caret leaves the old file before it appears in the new one.
@@ -589,6 +614,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
         onCompile: () => void runCompile(),
         onSyncToPdf: (target) => void syncToPdf(target),
         onSyncFromPdf: () => void viewer.syncFromPdf(),
+        onEdit: () => { if (syncActive) clearSyncHighlights(); },
         onComment: (from, to, rect) => {
           const quote = ytext.toString().slice(from, to);
           comments.compose(path, from, to, quote, rect, () => current?.view.focus());
@@ -772,6 +798,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
         editorRef.setSyncHighlight({ line: target.line, from: target.from, to: target.to });
       }
       void viewer.revealInPdf(r.page, r.y ?? 0, { boxes: r.boxes, word: target.word, phrase: target.phrase });
+      armSyncDismiss();
     } else if (clicked === undefined) {
       toast('No position in the PDF for this line (compile first).');
     }
@@ -1109,8 +1136,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
       if (viewer.pdfLoaded) { e.preventDefault(); void viewer.syncFromPdf(); }
     }
     if (e.key === 'Escape' && !e.defaultPrevented) {
-      viewer.clearSync();
-      current?.clearSyncHighlight();
+      clearSyncHighlights();
     }
   });
   let lastPane: 'editor' | 'viewer' = 'editor';
@@ -1118,6 +1144,12 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
     const target = e.target as Node;
     if (viewer.root.contains(target)) lastPane = 'viewer';
     else if (editorPane.contains(target)) lastPane = 'editor';
+    // Any subsequent click once you've seen the correspondence clears it immediately
+    // (skipping clicks on the ⇢/⇠ sync buttons themselves).
+    const btn = target instanceof Element ? target.closest('button') : null;
+    if (syncActive && performance.now() - syncShownAt > 300 && !(btn && (btn.textContent === '⇢' || btn.textContent === '⇠'))) {
+      clearSyncHighlights();
+    }
   }, true);
 
 }

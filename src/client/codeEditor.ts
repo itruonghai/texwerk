@@ -285,6 +285,8 @@ export interface CodeEditorOptions {
   onSyncToPdf: (target?: SyncClick) => void;
   /** Jump from the current PDF selection/position back to source. */
   onSyncFromPdf?: () => void;
+  /** Called when the document changes locally (e.g. typing). */
+  onEdit?: () => void;
   readOnly?: boolean;
   /** The rest of the project, for completing labels, citations and files. */
   project?: Omit<LatexProject, 'path'>;
@@ -395,6 +397,7 @@ export class CodeEditor {
         ]),
         yCollab(opts.ytext, opts.awareness, { undoManager: this.undo }),
         EditorView.updateListener.of((update) => {
+          if (update.docChanged) opts.onEdit?.();
           if (update.selectionSet || update.docChanged) {
             const head = update.state.selection.main.head;
             const line = update.state.doc.lineAt(head);

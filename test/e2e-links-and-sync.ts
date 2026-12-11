@@ -109,6 +109,10 @@ try {
     assert.ok(boxWidthPct > 15 && boxWidthPct < 55, `sync box should be column-scoped, got width=${boxWidthPct}%`);
     const selected = await page.evaluate(() => getSelection()?.toString() ?? '');
     assert.ok(selected.length > 0, 'the double-click still selects the word');
+    // A subsequent click clears the highlight immediately once you finish looking.
+    await page.waitForTimeout(350);
+    await page.locator('.cm-line').first().click();
+    await page.waitForFunction(() => !document.querySelector('.pdf-sync-box') && !document.querySelector('.cm-sync-line'), { timeout: 3000 });
   });
 
   await check('double-clicking a word in the PDF jumps to exact source word and highlights both sides', async () => {
