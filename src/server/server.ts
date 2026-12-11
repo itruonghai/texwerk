@@ -1,6 +1,8 @@
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
+import type { Socket } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import type { Duplex } from 'node:stream';
 import { extname, join, resolve } from 'node:path';
@@ -26,12 +28,17 @@ import { readZip, writeZip } from './zip.ts';
 import { allThreads, commentsMarkdown, sortThreads } from '../shared/comments.ts';
 import { messagesSince, parseRef, type ChatRef } from '../shared/chat.ts';
 import { annotatePdf, pdfPosition } from './pdfComments.ts';
+import { pdfDelta, pdfSnapshot } from './pdfStore.ts';
+import { cleanViewTiming, clientAddress, logTiming } from './timings.ts';
+import { PDF_DELTA_TYPE, PDF_HASH_HEADER } from '../shared/pdfDelta.ts';
 import { refusal } from './origin.ts';
+import { DEFAULT_TAILSCALED_SOCKET, tailnetWhoIs, type TailnetUser } from './tailscaleIdentity.ts';
 
 /**
  * The TeXWerk server: one HTTP port serving the browser client, a JSON API,
  * raw project files, the compiled PDFs, the mirror bridge script, and a
- * WebSocket per open project for live collaboration.
+ * WebSocket per open project for live collaboration. With `tls`, the same
+ * again over HTTPS on the tailnet address (see tailscaleIdentity.ts).
  *
  * Every top-level folder of `rootDir` is a project (and a git repository).
  * Nothing outside `rootDir` is ever read or written.
@@ -52,6 +59,22 @@ export interface ServerOptions {
    * people open; its host name is allowed like an `--allow-host`.
    */
   cloudflare?: CloudflareAccessConfig & { port: number; publicUrl?: string };
+  /**
+   * Also serve HTTPS on the tailnet address, terminating TLS here instead of
+   * behind `tailscale serve`, whose userspace TCP stack moves a tenth of what
+   * the tunnel carries. Each connection there is whoever tailscaled's `whois`
+   * names for its peer. The loopback listener above stays as it is.
+   */
+  tls?: TlsOptions;
+}
+
+export interface TlsOptions {
+  host: string;
+  port: number;
+  certFile: string;
+  keyFile: string;
+  /** tailscaled's LocalAPI socket; the default is where tailscaled puts it on Linux. */
+  tailscaleSocket?: string;
 }
 
 /** Routes a guest (see isGuest) may not use: anything beyond the projects shared with them. */
@@ -115,6 +138,14 @@ function contentDisposition(kind: 'inline' | 'attachment', name: string): string
 /** Types a browser runs scripts in when it navigates to them. */
 const ACTIVE_TYPES = /^(text\/html|image\/svg\+xml|application\/xml|text\/xml|application\/xhtml\+xml)\b/;
 
+/** Browser and platform in a word or two ("Safari/macOS"), enough to tell devices apart in the timings. */
+function userAgent(request: IncomingMessage): string {
+  const ua = String(request.headers['user-agent'] ?? '');
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'other';
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Mac OS X/.test(ua) ? 'macOS' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'other';
+  return `${browser}/${os}`;
+}
+
 /**
  * `untrusted`: a file someone put in a project, served from this origin. It
  * must never run as one of our pages: no sniffing, HTML and XML go out as
@@ -122,7 +153,7 @@ const ACTIVE_TYPES = /^(text\/html|image\/svg\+xml|application\/xml|text\/xml|ap
  * sandboxed. PDFs are left alone, since browsers' PDF viewers refuse to run
  * sandboxed and a PDF cannot reach the page's origin anyway.
  */
-async function sendFile(request: IncomingMessage, response: ServerResponse, abs: string, opts: { download?: string; noStore?: boolean; immutable?: boolean; untrusted?: boolean } = {}): Promise<void> {
+async function sendFile(request: IncomingMessage, response: ServerResponse, abs: string, opts: { download?: string; noStore?: boolean; immutable?: boolean; untrusted?: boolean; headers?: Record<string, string> } = {}): Promise<void> {
   let info;
   try { info = await stat(abs); } catch { throw new HttpError(404, 'not found'); }
   if (!info.isFile()) throw new HttpError(404, 'not found');
@@ -135,6 +166,7 @@ async function sendFile(request: IncomingMessage, response: ServerResponse, abs:
     if (type !== 'application/pdf') sandbox['content-security-policy'] = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
   }
   const headers: Record<string, string> = {
+    ...opts.headers,
     ...sandbox,
     'content-type': type,
     'cache-control': opts.noStore ? 'no-store' : opts.immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
@@ -397,16 +429,24 @@ export async function startServer(options: ServerOptions) {
     return url.searchParams.get('newName') ?? url.searchParams.get('name');
   }
 
+  // Connections to the tailnet HTTPS listener, and who tailscaled says is on the other end.
+  const tailnetUsers = new WeakMap<Socket, Promise<TailnetUser | null>>();
+  /** For a request over the tailnet listener its whois answer, else undefined. */
+  const tailnetUserOf = (request: IncomingMessage) => tailnetUsers.get(request.socket);
+
   async function identityOf(request: IncomingMessage, url: URL): Promise<Identity> {
     // On the Cloudflare listener, check the sign-in token first: it is all
     // resolveIdentity trusts there.
     const viaCloudflare = isCloudflareRequest(request);
     if (viaCloudflare) await cloudflare?.admit(request);
-    const identity = resolveIdentity(request, options.access, url.searchParams.get('name') ?? request.headers['x-texwerk-name'] as string ?? null);
+    const tailnet = await tailnetUserOf(request);
+    const identity = resolveIdentity(request, options.access, url.searchParams.get('name') ?? request.headers['x-texwerk-name'] as string ?? null, tailnet);
     if (!identity) {
       throw new HttpError(403, viaCloudflare
         ? 'not signed in — open this server through its Cloudflare Access address'
-        : 'unidentified connection — this server is reachable only through tailscale serve');
+        : tailnet === null
+          ? 'unidentified connection — tailscaled does not know this device, or it is a tagged device'
+          : 'unidentified connection — this server is reachable only over the tailnet');
     }
     return identity;
   }
@@ -497,6 +537,35 @@ export async function startServer(options: ServerOptions) {
         });
         response.end(annotated);
         return;
+      }
+      // The viewer says which PDF it has (`base`, empty for none): it gets
+      // only what changed since, or else the whole of the kept copy, which
+      // no compile writes into while it downloads.
+      const current = project.compile.pdfHash;
+      const kept = url.searchParams.has('base') ? pdfSnapshot(project.dir, current) : null;
+      if (kept && current) {
+        const have = url.searchParams.get('base');
+        const asked = Date.now();
+        const delta = have ? await pdfDelta(project.dir, have, current) : null;
+        const encodeMs = Date.now() - asked;
+        const size = delta ? delta.length : statSync(kept).size;
+        // Until the last byte left for the client (into tailscale serve's
+        // buffers, when it fronts the server), or the client went away.
+        response.once('close', () => void logTiming(project.dir, {
+          kind: 'pdf', rev: project.compile.rev, who, ip: clientAddress(request),
+          mode: response.statusCode === 304 ? 'not-modified' : delta ? 'delta' : 'full', status: response.statusCode,
+          bytes: response.statusCode === 304 ? 0 : size, encodeMs, sendMs: Date.now() - asked - encodeMs,
+          complete: response.writableFinished,
+        }));
+        if (delta) {
+          response.writeHead(200, {
+            'content-type': PDF_DELTA_TYPE, 'cache-control': 'no-store',
+            'content-length': String(delta.length), [PDF_HASH_HEADER]: current,
+          });
+          response.end(delta);
+          return;
+        }
+        return sendFile(request, response, kept, { headers: { [PDF_HASH_HEADER]: current } });
       }
       const download = url.searchParams.has('download') ? `${base}.pdf` : undefined;
       // Revalidated on every use (so access is still checked), but a reload with
@@ -763,7 +832,7 @@ export async function startServer(options: ServerOptions) {
     const role = await requireRole(identity, projectParam ?? '', 'view');
     const project = await getProject(projectParam);
     // Commenting is open to viewers, like "commenter" in Google Docs.
-    const reads = method === 'GET' || ['/api/compile', '/api/synctex/edit', '/api/synctex/view', '/api/synctex/lines', '/api/comments', '/api/chat'].includes(path);
+    const reads = method === 'GET' || ['/api/compile', '/api/timing', '/api/synctex/edit', '/api/synctex/view', '/api/synctex/lines', '/api/comments', '/api/chat'].includes(path);
     if (!reads && role === 'view') throw new HttpError(403, 'you have view-only access to this project');
     const bodyPath = (p: unknown) => {
       const clean = cleanPath(String(p ?? ''));
@@ -946,6 +1015,12 @@ export async function startServer(options: ServerOptions) {
       }
       const message = project.say(text, { author: who, login: identity.login, agent: bridge }, names, ref);
       return json(response, 200, { message });
+    }
+
+    // A browser's account of one PDF reaching its screen (see timings.ts).
+    if (path === '/api/timing' && method === 'POST') {
+      await logTiming(project.dir, { kind: 'view', who, ip: clientAddress(request), ua: userAgent(request), ...cleanViewTiming(await readJson(request)) });
+      return json(response, 200, { ok: true });
     }
 
     if (path === '/api/synctex/lines' && method === 'POST') {
@@ -1157,7 +1232,7 @@ export async function startServer(options: ServerOptions) {
     throw new HttpError(404, 'not found');
   }
 
-  const onRequest = (request: IncomingMessage, response: ServerResponse) => {
+  const serveRequest = (request: IncomingMessage, response: ServerResponse) => {
     handle(request, response).catch((err: unknown) => {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(err);
@@ -1165,6 +1240,35 @@ export async function startServer(options: ServerOptions) {
       else response.end();
     });
   };
+  const server = createServer(serveRequest);
+
+  // The tailnet listener: TLS here, over the kernel's TCP. Its certificate is
+  // `tailscale cert`'s, renewed by a timer outside the server; a renewed pair
+  // is picked up within the hour without dropping anyone.
+  const tls = options.tls;
+  let httpsServer: HttpsServer | null = null;
+  let tlsReload: ReturnType<typeof setInterval> | null = null;
+  if (tls) {
+    const readTls = async () => {
+      const [cert, key, certStat, keyStat] = await Promise.all([readFile(tls.certFile), readFile(tls.keyFile), stat(tls.certFile), stat(tls.keyFile)]);
+      return { cert, key, stamp: `${certStat.mtimeMs}:${keyStat.mtimeMs}` };
+    };
+    const first = await readTls();
+    let stamp = first.stamp;
+    httpsServer = createHttpsServer({ cert: first.cert, key: first.key }, serveRequest);
+    // Who is on the other end is settled once per connection, at the handshake.
+    httpsServer.on('secureConnection', (socket) => {
+      tailnetUsers.set(socket, tailnetWhoIs(socket.remoteAddress ?? '', socket.remotePort ?? 0, tls.tailscaleSocket ?? DEFAULT_TAILSCALED_SOCKET));
+    });
+    tlsReload = setInterval(() => {
+      void readTls().then((next) => {
+        if (next.stamp === stamp) return;
+        httpsServer?.setSecureContext({ cert: next.cert, key: next.key });
+        stamp = next.stamp;
+      }, (err: unknown) => console.error('could not reload the TLS certificate:', (err as Error).message));
+    }, 60 * 60 * 1000);
+    tlsReload.unref();
+  }
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
   const onUpgrade = async (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -1220,10 +1324,22 @@ export async function startServer(options: ServerOptions) {
       });
     });
   };
-
-  const server = createServer(onRequest);
   server.on('upgrade', (request, socket, head) => void onUpgrade(request, socket, head));
+  httpsServer?.on('upgrade', (request, socket, head) => void onUpgrade(request, socket, head));
+
   await new Promise<void>((done) => server.listen(options.port, options.host, done));
+  let tlsPort: number | undefined;
+  if (httpsServer && tls) {
+    const listening = httpsServer;
+    tlsPort = await new Promise<number>((done, fail) => {
+      listening.once('error', fail);
+      listening.listen(tls.port, tls.host, () => {
+        listening.off('error', fail);
+        const address = listening.address();
+        done(typeof address === 'object' && address ? address.port : tls.port);
+      });
+    });
+  }
 
   // Projects linked to Overleaf stay open (see Project.overleaf): edits made
   // there reach the files even while nobody has the project open here.
@@ -1248,7 +1364,7 @@ export async function startServer(options: ServerOptions) {
   // from the Cloudflare Access token alone (identity.ts).
   let cloudflareServer: ReturnType<typeof createServer> | null = null;
   if (options.cloudflare) {
-    cloudflareServer = createServer(onRequest);
+    cloudflareServer = createServer(serveRequest);
     cloudflareServer.on('connection', (socket) => admitCloudflareSocket(socket));
     cloudflareServer.on('upgrade', (request, socket, head) => void onUpgrade(request, socket, head));
     await new Promise<void>((done) => cloudflareServer!.listen(options.cloudflare!.port, '127.0.0.1', done));
@@ -1259,13 +1375,17 @@ export async function startServer(options: ServerOptions) {
     ? Object.values(networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4').map((i) => i!.address)
     : [options.host];
   for (const h of hosts) urls.push(`http://${h}:${options.port}/`);
+  if (tls && tlsPort) urls.push(`https://${tls.host.includes(':') ? `[${tls.host}]` : tls.host}:${tlsPort}/`);
 
   return {
     urls,
     cloudflarePort: cloudflareServer ? options.cloudflare!.port : undefined,
+    tlsPort,
     async close() {
       server.close();
       cloudflareServer?.close();
+      httpsServer?.close();
+      if (tlsReload) clearInterval(tlsReload);
       for (const ws of wss.clients) ws.terminate();
       await Promise.all([...projects.values()].map(async (p) => (await p.catch(() => null))?.close()));
     },

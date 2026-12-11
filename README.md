@@ -200,21 +200,43 @@ must not be exposed to the open internet.
   selected in the file tree. Double-clicking an included figure (an image or
   PDF placed by `\includegraphics`) opens a small menu right there: **Jump
   into figure** shows its file, **Jump to where it is included** goes to the
-  `\includegraphics` line.
+  `\includegraphics` line. The PDF's text can be selected and copied (PDF.js's
+  text layer).
+- **Search.** `Ctrl+F` / `⌘F` searches the pane you last clicked in. In the
+  editor that is the file's own search (with replace); over the PDF a search
+  bar (also ⌕ in the PDF toolbar) finds every place a phrase is printed,
+  ignoring case and line breaks, even a word hyphenated across lines; `Enter`
+  and `Shift+Enter` step through the hits, `Esc` closes it. Text selected in
+  the PDF is what it searches for first.
 - **Compile.** `latexmk` with pdfLaTeX, XeLaTeX or LuaLaTeX; auto-compile after
   edits or `Ctrl+S` / `Ctrl+Enter`. `tex/` holds fixed versions of packages
   that are buggy in the server's TeX Live (lineno), found after the project's
   own files and before TeX Live's. The Log tab lists errors and warnings with
   links to the line, and the raw latexmk output and TeX log.
-- **PDF size and speed.** The menu bar shows the compiled PDF's size: green
-  below 15 MB, yellow below 40 MB, red above, since every viewer downloads the
-  whole PDF after each compile. While it downloads, the PDF pane shows how
+- **PDF size and speed.** After a compile, each viewer downloads only what
+  changed in the PDF, not all of it: the figures are the same bytes as
+  before, so a text edit to a 10 MB paper comes to about 100 KB. The server
+  keeps the last four PDFs in `.texwerk/pdfs/` to diff against; a viewer
+  further behind, or opening the project, downloads the whole file. The menu
+  bar shows the compiled PDF's size: green below 15 MB, yellow below 40 MB,
+  red above. While it downloads, the PDF pane shows how
   much has arrived; reopening a project whose PDF has not changed reuses the
   browser's copy (it only checks with the server that it is still current
   and that you still have access). It also warns when a page is slow to draw
   (1.5 s, or 150,000 drawing operations: a vector scatter plot with tens of
   thousands of points). A click lists the largest files the paper includes
   and the slow pages, with how to shrink or rasterize them.
+- **Timings, for when it felt slow.** Every compile, every PDF sent and every
+  PDF reaching a screen is logged to the project's `.texwerk/timings.jsonl`:
+  - the compile: waiting behind another, latexmk and its number of runs, the
+    server's load, free memory and longest event-loop stall;
+  - the download: whole or delta, bytes, time, as the server and as the
+    browser saw it, with the browser's tailnet address and device;
+  - PDF.js reading and drawing, and the whole wait from the click (or the
+    compile finishing) until the new PDF is on screen.
+
+  `node src/server/timingsReport.ts <projects root> [--since 2026-11-18]
+  [--slow 5]` prints one line per wait and names the part that took longest.
 - **Download** the project as a .zip or the compiled PDF at any time. New
   projects from a template, from an uploaded .zip, or by cloning a git repo.
 
@@ -249,15 +271,28 @@ The server listens on port 5810, every interface. Each top-level folder of
 | --- | --- |
 | The local network (and the tailnet) | `npm run serve -- /path/to/projects` |
 | The tailnet only | `npm run serve -- /path/to/projects --host "$(tailscale ip -4)"` |
-| The tailnet only, HTTPS, tailnet identities | `npm run serve -- /path/to/projects --host 127.0.0.1 --access you@example.com`<br>plus `tailscale serve --bg --https=10000 http://127.0.0.1:5810` |
+| The tailnet only, HTTPS, tailnet identities (fast) | `npm run serve -- /path/to/projects --host 127.0.0.1 --access you@example.com --tls-host "$(tailscale ip -4)" --tls-port 10000 --tls-cert cert.pem --tls-key key.pem`<br>with `tailscale cert --cert-file cert.pem --key-file key.pem <machine>.<tailnet>.ts.net` |
+| The tailnet only, HTTPS, tailnet identities (simple) | `npm run serve -- /path/to/projects --host 127.0.0.1 --access you@example.com`<br>plus `tailscale serve --bg --https=10000 http://127.0.0.1:5810` |
 
-With `--access`, identity comes from the `Tailscale-User-Login` headers that
-`tailscale serve` adds, trusted only on loopback, and a project can be private,
+`tailscale serve` accepts connections in tailscaled's userspace TCP stack, which
+moves a tenth of what the tunnel carries, so large PDFs and downloads are slow
+behind it. With `--tls-*` the server terminates HTTPS itself on the tailnet
+address and asks tailscaled (`whois`) who each connection is. The certificate
+from `tailscale cert` lasts 90 days: renew it from a daily timer (the server
+picks up new files within the hour). Run the server as a user that can reach
+`/run/tailscale/tailscaled.sock`.
+
+With `--access`, identity comes from tailscaled's `whois` on the HTTPS
+listener, or from the `Tailscale-User-Login` headers that `tailscale serve`
+adds, trusted only on loopback. A project can be private,
 shared with named people, or view-only. Its permissions live in
 `.texwerk/access.json` (owner, public or private, and `edit`/`view` grants),
-outside the project's files, so they are never committed or mirrored. A
-project without that file is public and editable by everyone, so turning
-`--access` on changes nothing until somebody restricts a project. Without
+outside the project's files, so they are never committed or mirrored.
+Everything is private by default: a project without that file (say, one copied
+into the projects folder by hand), or with a broken one, is visible only to the
+administrator until they share it or make it public. To check what is public,
+switch the projects browser from **Private** (the default) to **Public only**:
+it lists every project anyone on the server can open, from every folder. Without
 `--access`, people type a name, used for carets and the history, and everyone
 who can reach the server can open and edit every project. Either way there are
 no passwords: this is for trusted networks. Never expose it with
@@ -283,7 +318,9 @@ re-sync, keeping local edits they had not sent yet.
   files on disk within ~120 ms; changes on disk (git pull, a shell on the
   server) are folded back in as minimal edits. `history.ts` keeps the edit
   history in `.texwerk/history/`, `git.ts` the labels, `compile.ts` runs
-  latexmk into `.texwerk/build/`, `identity.ts` and `access.ts` decide who
+  latexmk into `.texwerk/build/`, `pdfStore.ts` keeps recent PDFs and sends
+  viewers what changed (`shared/pdfDelta.ts`), `timings.ts` logs how long
+  each step took, `identity.ts` and `access.ts` decide who
   may open or edit what, and `origin.ts` turns away other websites.
   `.texwerk/` is excluded from git.
 - `src/server/overleaf/` — the Overleaf link: `socketio.ts` (Overleaf's
@@ -310,6 +347,7 @@ node test/e2e-bridge.ts <origin> <project> <mirrorDir>          # with a server 
 node test/e2e-latex-editing.ts <origin> <projectsRoot>          # completion, Enter and vim in Chromium
 node test/e2e-links-and-sync.ts <origin>                        # comment links, double-click to PDF, lineno fix
 node test/e2e-overleaf.ts                                       # the Overleaf dialog and live link in Chromium (after npm run build)
+node test/e2e-pdf-text-search.ts <origin>                       # selecting PDF text, Ctrl+F in the PDF and the editor
 MODE=all node test/stress-bridge.ts <origin> <project> <mirrorDir> 8
 ```
 
@@ -339,10 +377,12 @@ TeXWerk trusts everyone who can reach it. Please keep that in mind:
 
 - Without `--access`, everyone who can reach the server can open, edit and
   delete every project. People type a name; nothing checks it.
-- With `--access`, identity comes from `tailscale serve`'s
-  `Tailscale-User-Login` header, which the server trusts only from loopback.
-  Bind `--host 127.0.0.1` and publish only through `tailscale serve`. A request
-  from a shell on the machine itself counts as the administrator.
+- With `--access`, identity comes from tailscaled's `whois` for each
+  connection to the `--tls-*` listener (a peer cannot forge it; headers there
+  are ignored, and devices tailscaled does not know or tagged devices are
+  refused), or from `tailscale serve`'s `Tailscale-User-Login` header, which
+  the server trusts only from loopback. Bind `--host 127.0.0.1`. A request from
+  a shell on the machine itself counts as the administrator.
 - Nothing in a project runs as code on the server. latexmk ignores
   `latexmkrc` files, TeX keeps its restricted shell escape, and git runs no
   hooks and checks out symbolic links as plain files. A pull or clone that

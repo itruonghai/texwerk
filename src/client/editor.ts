@@ -226,7 +226,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
       bytes !== undefined ? h('span', { class: `size ${level}` }, formatMegabytes(bytes)) : '',
       slowPages.length ? h('span', { class: 'slow' }, `⚠ slow ${pageList(slowPages)}`) : '');
     pdfInfoBtn.title = [
-      bytes !== undefined ? `The compiled PDF is ${formatMegabytes(bytes)}. Everyone viewing the project downloads all of it after every compile.` : '',
+      bytes !== undefined ? `The compiled PDF is ${formatMegabytes(bytes)}. Everyone opening the project downloads all of it.` : '',
       slowPages.length ? `Some pages take long to draw: ${pageList(slowPages)}.` : '',
       'Click for details.',
     ].filter(Boolean).join(' ');
@@ -239,7 +239,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
       h('h2', {}, 'PDF size and speed'),
       ...(bytes !== undefined ? [
         h('p', {}, 'The compiled PDF is ', h('b', { class: `pdf-size-text ${pdfSizeLevel(bytes)}` }, formatMegabytes(bytes)), '. ',
-          'Everyone viewing the project downloads the whole PDF again after every compile, so a big PDF makes each compile feel slow, more so on a home connection. ',
+          'Everyone opening the project downloads all of it, which is slow on a home connection; after a compile, viewers only download what changed, usually much less unless a figure changed. ',
           `The size shows green below ${PDF_SIZE_WARN / 1e6} MB, yellow below ${PDF_SIZE_BAD / 1e6} MB, and red above.`),
         ...(heavy.length && pdfSizeLevel(bytes) !== 'ok' ? [
           h('h3', {}, 'Largest files the paper includes'),
@@ -722,6 +722,7 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
 
   async function runCompile(clean = false): Promise<void> {
     compileClickedAt = Date.now();
+    viewer.noteCompileClicked(me.name);
     compileBtn.textContent = '… Compiling';
     compileBtn.classList.add('busy');
     try {
@@ -1070,7 +1071,21 @@ export async function renderEditor(app: HTMLElement, project: string, meInfo: Me
   // ------------------------------------------------------------ keys
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'Enter')) { e.preventDefault(); void runCompile(); }
+    // Ctrl+F searches the pane last clicked in: the PDF, or the file being
+    // edited (inside the editor, its own search handles the key first). The
+    // browser's find sees neither: the PDF is drawn, and the editor only
+    // renders the lines in view.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && !e.defaultPrevented) {
+      if (lastPane === 'viewer' && viewer.pdfLoaded) { e.preventDefault(); viewer.openFind(); }
+      else if (current) { e.preventDefault(); current.openSearch(); }
+    }
   });
+  let lastPane: 'editor' | 'viewer' = 'editor';
+  document.addEventListener('pointerdown', (e) => {
+    const target = e.target as Node;
+    if (viewer.root.contains(target)) lastPane = 'viewer';
+    else if (editorPane.contains(target)) lastPane = 'editor';
+  }, true);
 
 }
 

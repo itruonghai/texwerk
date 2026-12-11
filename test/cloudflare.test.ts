@@ -67,10 +67,10 @@ function call(port: number, path: string, opts: { method?: string; headers?: Rec
 async function server(t: { after: (fn: () => Promise<void>) => void }) {
   const root = await mkdtemp(join(tmpdir(), 'texwerk-cloudflare-'));
   const projects = join(root, 'projects');
-  const access = (sharedWith: Array<{ login: string; role: string }>) =>
-    JSON.stringify({ owner: ADMIN, visibility: 'private', sharedWith, publicRole: 'view' });
+  const access = (sharedWith: Array<{ login: string; role: string }>, visibility: 'private' | 'public' = 'private', publicRole: 'view' | 'edit' = 'view') =>
+    JSON.stringify({ owner: ADMIN, visibility, sharedWith, publicRole });
   for (const [name, sidecar] of [
-    ['Public', null],
+    ['Public', access([], 'public', 'edit')],
     ['Shared', access([{ login: GUEST, role: 'edit' }])],
     ['Viewed', access([{ login: GUEST, role: 'view' }])],
     ['Private', access([])],

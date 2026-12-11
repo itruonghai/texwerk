@@ -20,6 +20,8 @@ import { chatArray, cleanMessage, findMentions, fromJsonl, toJsonl, type ChatMes
 import { authorRuns } from '../shared/provenance.ts';
 import { isMassDeletion, MASS_DELETION_WINDOW_MS } from '../shared/deletionGuard.ts';
 import { BUILD_DIR, pdfWeight, runLatexmk } from './compile.ts';
+import { snapshotPdf } from './pdfStore.ts';
+import { logTiming, serverLoad } from './timings.ts';
 import { ensureRepo } from './git.ts';
 import { hashBytes, History } from './history.ts';
 import { listTrash, moveToTrash, PROJECT_TRASH, readEntry, restoreFromTrash, type TrashMeta } from './trash.ts';
@@ -219,7 +221,7 @@ export class Project {
       for (const wake of this.chatWaiters.splice(0)) wake();
     });
     this.startWatcher();
-    this.flushTimer = setInterval(() => { void this.history.flush(); }, 1000);
+    this.flushTimer = setInterval(() => { this.history.flush().catch((err) => this.warnBackground('history', err)); }, 1000);
     this.scheduleUnload();
   }
 
@@ -300,6 +302,8 @@ export class Project {
       this.compile = { ...saved, state: 'done', hasPdf: Boolean(this.lastPdf) };
       // Compiles saved before the PDF's size was recorded.
       if (this.lastPdf && this.compile.pdfBytes === undefined) Object.assign(this.compile, await pdfWeight(this.dir, this.lastPdf).catch(() => ({})));
+      // Compiles saved before PDFs were kept for deltas, or a kept copy since pruned.
+      this.compile.pdfHash = this.lastPdf ? await snapshotPdf(this.dir, this.lastPdf).catch(() => undefined) : undefined;
       this.lastOutput = await readFile(join(this.dir, BUILD_DIR, 'texwerk-output.txt'), 'utf8').catch(() => '');
       const stem = saved.mainFile.split('/').pop()!.replace(/\.[^.]+$/, '');
       this.lastLog = await readFile(join(this.dir, BUILD_DIR, `${stem}.log`), 'latin1').catch(() => '');
@@ -520,9 +524,18 @@ export class Project {
       if (t) clearTimeout(t);
       this.watchTimers.set(rel, setTimeout(() => {
         this.watchTimers.delete(rel);
-        void this.reconcile(rel);
+        this.reconcile(rel).catch((err) => this.warnBackground(`reconcile ${rel}`, err));
       }, WATCH_DEBOUNCE_MS));
     }, skip);
+  }
+
+  /**
+   * Timers and the watcher run without a caller to report to. A failure there
+   * (the project's folder deleted on disk while it is open) is logged, not
+   * left unhandled, which would take down the whole server.
+   */
+  private warnBackground(what: string, err: unknown): void {
+    console.error(`[${this.name}] ${what} failed:`, (err as Error).message);
   }
 
   /** Fold whatever is on disk at `rel` into the document. */
@@ -803,11 +816,14 @@ export class Project {
     if (clean) this.cleanNext = true;
     if (this.compiling) {
       this.compileQueued = by;
+      this.queuedSince ??= Date.now();
       return this.compiling;
     }
+    const requestedAt = this.queuedSince ?? Date.now();
+    this.queuedSince = null;
     // A compile that throws (the folder moved or deleted under it, a full disk)
     // must not reject unhandled: that would take the whole server down.
-    this.compiling = this.runCompile(by).catch((err: Error) => {
+    this.compiling = this.runCompile(by, requestedAt).catch((err: Error) => {
       if (this.closed) return;
       console.error(`[texwerk] compile of ${this.name} failed:`, err);
       this.compile = {
@@ -826,8 +842,13 @@ export class Project {
     return this.compiling;
   }
 
-  private async runCompile(by: string): Promise<void> {
+  /** When the compile waiting behind the running one was first asked for. */
+  private queuedSince: number | null = null;
+
+  private async runCompile(by: string, requestedAt = Date.now()): Promise<void> {
+    const began = Date.now();
     await this.persistAll();
+    const persisted = Date.now();
     if (!this.settings.mainFile) {
       this.settings.mainFile = this.guessMainFile();
       if (this.settings.mainFile) await this.saveSettings();
@@ -839,6 +860,7 @@ export class Project {
     // After a failed or PDF-less run, "nothing changed" is not an answer.
     const force = this.compile.rev > 0 && (!this.compile.ok || !this.lastPdf);
     const run = await runLatexmk(this.dir, this.settings, { force, clean });
+    const compiled = Date.now();
     if (clean && !run.pdf) this.lastPdf = null;
     if (run.pdf) this.lastPdf = run.pdf;
     this.lastOutput = run.output;
@@ -855,9 +877,17 @@ export class Project {
       issues: run.issues,
       upToDate: run.upToDate,
       ...(this.lastPdf ? await pdfWeight(this.dir, this.lastPdf).catch(() => ({})) : {}),
+      pdfHash: this.lastPdf ? await snapshotPdf(this.dir, this.lastPdf).catch(() => undefined) : undefined,
     };
     await writeFile(join(this.dir, BUILD_DIR, 'texwerk-compile.json'), JSON.stringify({ ...this.compile, pdf: this.lastPdf }));
     this.broadcastEvent({ t: 'compile', compile: this.compile });
+    const done = Date.now();
+    void logTiming(this.dir, {
+      kind: 'compile', rev: this.compile.rev, by, ok: run.ok, upToDate: run.upToDate, forced: run.forced || undefined,
+      waitedMs: began - requestedAt, persistMs: persisted - began, latexmkMs: compiled - persisted,
+      runs: (run.output.match(/^Run number /gm) ?? []).length, afterMs: done - compiled, totalMs: done - requestedAt,
+      pdfBytes: this.compile.pdfBytes, viewers: this.conns.size, ...serverLoad(),
+    });
   }
 
   isCompiling(): Promise<void> | null {
